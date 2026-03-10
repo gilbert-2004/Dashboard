@@ -6,6 +6,7 @@ Application web de gestion scolaire construite avec **Python**, **Dash Plotly** 
 
 - Base SQL + creation automatique des tables
 - Script de migration Excel vers SQL
+- Import historique Excel depuis l'interface (module dedie avec resume des erreurs)
 - CRUD complet des cours + progression (heures faites / heures prevues)
 - Enregistrement des seances + appel numerique des absents + historique
 - Gestion etudiants + tableau de bord (absenteisme, moyenne generale)
@@ -59,6 +60,13 @@ Commande:
 ```bash
 python scripts/migrate_from_excel.py chemin/vers/fichier.xlsx
 ```
+
+Option web (recommandee):
+
+- Ouvrir l'onglet **Migration Excel**
+- Telecharger le **template historique** multi-feuilles (Students, Courses, Sessions, Attendance, Grades)
+- Charger un fichier `.xlsx` historique
+- Lancer la migration et consulter le tableau de synthese par feuille (creees, mises a jour, ignorees, erreurs)
 
 ## Deploiement sur Render
 

@@ -48,6 +48,7 @@ app.layout = html.Div(
                     className="navbar",
                     children=[
                         nav_link("Accueil", "/"),
+                        nav_link("Migration Excel", "/migration"),
                         nav_link("Cours", "/courses"),
                         nav_link("Seances & Presences", "/sessions"),
                         nav_link("Etudiants & Notes", "/students"),

@@ -295,3 +295,358 @@ def analytics_payload(db: OrmSession) -> dict[str, list[dict[str, Any]]]:
     )
     avg_rows = [{"course": item.course_code, "avg_grade": float(item.avg_grade)} for item in per_course]
     return {"grades": grade_rows, "avg_course": avg_rows}
+
+
+def import_historical_workbook(db: OrmSession, workbook_sheets: dict[str, pd.DataFrame]) -> dict[str, Any]:
+    if not workbook_sheets:
+        raise ServiceError("Le classeur Excel est vide.")
+
+    sheet_aliases = {
+        "students": ["students", "etudiants"],
+        "courses": ["courses", "cours"],
+        "sessions": ["sessions", "seances"],
+        "attendance": ["attendance", "presences", "absences"],
+        "grades": ["grades", "notes"],
+    }
+    canonical_names = {
+        "students": "Students",
+        "courses": "Courses",
+        "sessions": "Sessions",
+        "attendance": "Attendance",
+        "grades": "Grades",
+    }
+
+    normalized = {str(name).strip().lower(): df for name, df in workbook_sheets.items()}
+
+    resolved_sheets: dict[str, pd.DataFrame] = {}
+    missing_sheets: list[str] = []
+    for key, aliases in sheet_aliases.items():
+        found = None
+        for alias in aliases:
+            if alias in normalized:
+                found = normalized[alias]
+                break
+        if found is None:
+            missing_sheets.append(canonical_names[key])
+            found = pd.DataFrame()
+        resolved_sheets[key] = found
+
+    stats: dict[str, dict[str, int]] = {
+        key: {"inserted": 0, "updated": 0, "skipped": 0, "errors": 0} for key in sheet_aliases
+    }
+    error_samples: list[str] = []
+
+    def push_error(sheet_key: str, row_idx: int, message: str):
+        stats[sheet_key]["errors"] += 1
+        if len(error_samples) < 12:
+            error_samples.append(f"{canonical_names[sheet_key]} (ligne {row_idx}): {message}")
+
+    def parse_excel_date(value: Any) -> date | None:
+        if pd.isna(value):
+            return None
+        if isinstance(value, datetime):
+            return value.date()
+        if isinstance(value, date):
+            return value
+        return parse_date(str(value)[:10])
+
+    students_df = resolved_sheets["students"]
+    for idx, row in students_df.iterrows():
+        row_num = int(idx) + 2
+        raw_id = row.get("ID")
+        if pd.isna(raw_id):
+            stats["students"]["skipped"] += 1
+            continue
+
+        try:
+            student_id = int(raw_id)
+            last_name = str(row.get("Nom", "")).strip()
+            first_name = str(row.get("Prenom", "")).strip()
+            email_raw = row.get("Email")
+            email = str(email_raw).strip().lower() if pd.notna(email_raw) else f"student{student_id}@sga.local"
+            birth_date = parse_excel_date(row.get("Date de naissance"))
+
+            if not last_name or not first_name:
+                stats["students"]["skipped"] += 1
+                continue
+
+            duplicate_email = (
+                db.query(Student)
+                .filter(Student.email == email, Student.id != student_id)
+                .one_or_none()
+            )
+            if duplicate_email:
+                push_error("students", row_num, f"email deja utilise ({email})")
+                continue
+
+            student = db.get(Student, student_id)
+            if student:
+                stats["students"]["updated"] += 1
+            else:
+                student = Student(id=student_id)
+                stats["students"]["inserted"] += 1
+
+            student.last_name = last_name
+            student.first_name = first_name
+            student.email = email
+            student.birth_date = birth_date
+            db.add(student)
+        except ServiceError as exc:
+            push_error("students", row_num, str(exc))
+        except Exception as exc:
+            push_error("students", row_num, f"ligne invalide ({exc})")
+
+    courses_df = resolved_sheets["courses"]
+    for idx, row in courses_df.iterrows():
+        row_num = int(idx) + 2
+        code = str(row.get("Code", "")).strip().upper()
+        if not code:
+            stats["courses"]["skipped"] += 1
+            continue
+
+        try:
+            label = str(row.get("Libelle", "")).strip()
+            teacher = str(row.get("Enseignant", "")).strip()
+            total_hours = float(row.get("Volume horaire total", 0) or 0)
+
+            if not label or not teacher:
+                stats["courses"]["skipped"] += 1
+                continue
+
+            course = db.get(Course, code)
+            if course:
+                stats["courses"]["updated"] += 1
+            else:
+                course = Course(code=code)
+                stats["courses"]["inserted"] += 1
+
+            course.label = label
+            course.total_hours = total_hours
+            course.teacher = teacher
+            db.add(course)
+        except Exception as exc:
+            push_error("courses", row_num, f"ligne invalide ({exc})")
+
+    sessions_df = resolved_sheets["sessions"]
+    for idx, row in sessions_df.iterrows():
+        row_num = int(idx) + 2
+        raw_id = row.get("ID")
+        if pd.isna(raw_id):
+            stats["sessions"]["skipped"] += 1
+            continue
+
+        try:
+            session_id = int(raw_id)
+            course_code = str(row.get("ID_Course", "")).strip().upper()
+            date_value = parse_excel_date(row.get("Date"))
+            duration_hours = float(row.get("Duree (h)", 0) or 0)
+            topic = str(row.get("Theme aborde", "")).strip()
+
+            if not course_code or not date_value or not topic:
+                stats["sessions"]["skipped"] += 1
+                continue
+            if not db.get(Course, course_code):
+                push_error("sessions", row_num, f"cours inexistant ({course_code})")
+                continue
+
+            session_obj = db.get(Session, session_id)
+            if session_obj:
+                stats["sessions"]["updated"] += 1
+            else:
+                session_obj = Session(id=session_id)
+                stats["sessions"]["inserted"] += 1
+
+            session_obj.course_code = course_code
+            session_obj.date = date_value
+            session_obj.duration_hours = duration_hours
+            session_obj.topic = topic
+            db.add(session_obj)
+        except ServiceError as exc:
+            push_error("sessions", row_num, str(exc))
+        except Exception as exc:
+            push_error("sessions", row_num, f"ligne invalide ({exc})")
+
+    attendance_df = resolved_sheets["attendance"]
+    for idx, row in attendance_df.iterrows():
+        row_num = int(idx) + 2
+        raw_session_id = row.get("ID_Session")
+        raw_student_id = row.get("ID_Student")
+        if pd.isna(raw_session_id) or pd.isna(raw_student_id):
+            stats["attendance"]["skipped"] += 1
+            continue
+
+        try:
+            session_id = int(raw_session_id)
+            student_id = int(raw_student_id)
+
+            if not db.get(Session, session_id) or not db.get(Student, student_id):
+                push_error("attendance", row_num, "session ou etudiant introuvable")
+                continue
+
+            existing = (
+                db.query(Attendance)
+                .filter(Attendance.session_id == session_id, Attendance.student_id == student_id)
+                .one_or_none()
+            )
+            if existing:
+                stats["attendance"]["updated"] += 1
+                continue
+
+            db.add(Attendance(session_id=session_id, student_id=student_id))
+            stats["attendance"]["inserted"] += 1
+        except Exception as exc:
+            push_error("attendance", row_num, f"ligne invalide ({exc})")
+
+    grades_df = resolved_sheets["grades"]
+    for idx, row in grades_df.iterrows():
+        row_num = int(idx) + 2
+        raw_student_id = row.get("ID_Student")
+        course_code = str(row.get("ID_Course", "")).strip().upper()
+        raw_note = row.get("Note")
+        if pd.isna(raw_student_id) or not course_code or pd.isna(raw_note):
+            stats["grades"]["skipped"] += 1
+            continue
+
+        try:
+            student_id = int(raw_student_id)
+            note = float(raw_note)
+            coeff = float(row.get("Coefficient", 1) or 1)
+
+            if not db.get(Student, student_id) or not db.get(Course, course_code):
+                push_error("grades", row_num, "cours ou etudiant introuvable")
+                continue
+
+            existing = (
+                db.query(Grade)
+                .filter(Grade.student_id == student_id, Grade.course_code == course_code)
+                .one_or_none()
+            )
+
+            if existing:
+                existing.grade = note
+                existing.coefficient = coeff
+                stats["grades"]["updated"] += 1
+            else:
+                db.add(Grade(student_id=student_id, course_code=course_code, grade=note, coefficient=coeff))
+                stats["grades"]["inserted"] += 1
+        except Exception as exc:
+            push_error("grades", row_num, f"ligne invalide ({exc})")
+
+    db.flush()
+
+    summary_rows = []
+    totals = {"processed": 0, "inserted": 0, "updated": 0, "skipped": 0, "errors": 0}
+    for key in ["students", "courses", "sessions", "attendance", "grades"]:
+        sheet_stats = stats[key]
+        processed = sheet_stats["inserted"] + sheet_stats["updated"] + sheet_stats["skipped"] + sheet_stats["errors"]
+        summary_rows.append(
+            {
+                "sheet": canonical_names[key],
+                "inserted": sheet_stats["inserted"],
+                "updated": sheet_stats["updated"],
+                "skipped": sheet_stats["skipped"],
+                "errors": sheet_stats["errors"],
+                "processed": processed,
+            }
+        )
+        totals["processed"] += processed
+        totals["inserted"] += sheet_stats["inserted"]
+        totals["updated"] += sheet_stats["updated"]
+        totals["skipped"] += sheet_stats["skipped"]
+        totals["errors"] += sheet_stats["errors"]
+
+    return {
+        "summary_rows": summary_rows,
+        "totals": totals,
+        "missing_sheets": missing_sheets,
+        "error_samples": error_samples,
+    }
+
+
+def generate_historical_template_workbook() -> bytes:
+    students_df = pd.DataFrame(
+        [
+            {
+                "ID": 1001,
+                "Nom": "Diallo",
+                "Prenom": "Aminata",
+                "Email": "aminata.diallo@sga.local",
+                "Date de naissance": "2004-02-15",
+            },
+            {
+                "ID": 1002,
+                "Nom": "Kone",
+                "Prenom": "Moussa",
+                "Email": "moussa.kone@sga.local",
+                "Date de naissance": "2003-11-30",
+            },
+            {
+                "ID": 1003,
+                "Nom": "Traore",
+                "Prenom": "Fatou",
+                "Email": "fatou.traore@sga.local",
+                "Date de naissance": "2004-07-09",
+            },
+        ]
+    )
+
+    courses_df = pd.DataFrame(
+        [
+            {
+                "Code": "MATH101",
+                "Libelle": "Analyse mathematique",
+                "Volume horaire total": 42,
+                "Enseignant": "Dr Coulibaly",
+            },
+            {
+                "Code": "INFO201",
+                "Libelle": "Programmation Python",
+                "Volume horaire total": 36,
+                "Enseignant": "Mme Keita",
+            },
+        ]
+    )
+
+    sessions_df = pd.DataFrame(
+        [
+            {
+                "ID": 501,
+                "ID_Course": "MATH101",
+                "Date": "2026-01-12",
+                "Duree (h)": 2,
+                "Theme aborde": "Derivees et applications",
+            },
+            {
+                "ID": 502,
+                "ID_Course": "INFO201",
+                "Date": "2026-01-14",
+                "Duree (h)": 3,
+                "Theme aborde": "Structures de donnees en Python",
+            },
+        ]
+    )
+
+    attendance_df = pd.DataFrame(
+        [
+            {"ID_Session": 501, "ID_Student": 1002},
+            {"ID_Session": 502, "ID_Student": 1003},
+        ]
+    )
+
+    grades_df = pd.DataFrame(
+        [
+            {"ID_Student": 1001, "ID_Course": "MATH101", "Note": 15.5, "Coefficient": 2},
+            {"ID_Student": 1002, "ID_Course": "MATH101", "Note": 12.0, "Coefficient": 2},
+            {"ID_Student": 1003, "ID_Course": "INFO201", "Note": 17.0, "Coefficient": 1},
+        ]
+    )
+
+    stream = BytesIO()
+    with pd.ExcelWriter(stream, engine="openpyxl") as writer:
+        students_df.to_excel(writer, index=False, sheet_name="Students")
+        courses_df.to_excel(writer, index=False, sheet_name="Courses")
+        sessions_df.to_excel(writer, index=False, sheet_name="Sessions")
+        attendance_df.to_excel(writer, index=False, sheet_name="Attendance")
+        grades_df.to_excel(writer, index=False, sheet_name="Grades")
+    stream.seek(0)
+    return stream.read()
