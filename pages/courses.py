@@ -53,12 +53,20 @@ layout = html.Div(
                 )
             ],
         ),
+        html.Div(
+            className="card",
+            children=[
+                html.H3("Progression visuelle"),
+                html.Div(id="course-progress-bars"),
+            ],
+        ),
     ],
 )
 
 
 @callback(
     Output("course-table", "data"),
+    Output("course-progress-bars", "children"),
     Input("btn-course-refresh", "n_clicks"),
     Input("btn-course-add", "n_clicks"),
     Input("btn-course-update", "n_clicks"),
@@ -66,7 +74,27 @@ layout = html.Div(
 )
 def refresh_courses(*_):
     with get_session() as db:
-        return get_course_progress_rows(db)
+        rows = get_course_progress_rows(db)
+
+    cards = []
+    for item in rows:
+        progress = float(item.get("progress") or 0)
+        cards.append(
+            html.Div(
+                className="kpi-card",
+                style={"marginBottom": "10px"},
+                children=[
+                    html.Div(f"{item['code']} - {item['label']}"),
+                    html.Progress(value=progress, max=100, style={"width": "100%", "height": "16px"}),
+                    html.Div(f"{item['done_hours']}h / {item['total_hours']}h ({progress}%)", className="hero-subtitle"),
+                ],
+            )
+        )
+
+    if not cards:
+        cards = [html.Div("Aucun cours disponible.", className="hero-subtitle")]
+
+    return rows, cards
 
 
 @callback(

@@ -28,7 +28,19 @@ def get_session():
         db.close()
 
 
+import os
+
 def init_db():
-    import models  # noqa: F401
+    import models  # Ensure SQLAlchemy models are imported before create_all
+    
+    # Si on utilise SQLite, on s'assure que le dossier parent existe
+    if "sqlite" in engine.url.drivername:
+        # Récupère le chemin du fichier à partir de l'URL (ex: instance/sga.db)
+        db_path = engine.url.database
+        if db_path:
+            db_dir = os.path.dirname(db_path)
+            if db_dir and not os.path.exists(db_dir):
+                os.makedirs(db_dir, exist_ok=True)
+                print(f"Dossier {db_dir} créé.")
 
     Base.metadata.create_all(bind=engine)

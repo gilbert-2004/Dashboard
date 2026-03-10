@@ -181,11 +181,31 @@ def compute_student_dashboard(db: OrmSession, student_id: int) -> dict[str, Any]
     absences = db.query(func.count(Attendance.id)).filter(Attendance.student_id == student_id).scalar() or 0
     absence_rate = (absences / total_sessions * 100) if total_sessions else 0
 
+    total_hours = db.query(func.coalesce(func.sum(Session.duration_hours), 0.0)).scalar() or 0.0
+    absence_hours = (
+        db.query(func.coalesce(func.sum(Session.duration_hours), 0.0))
+        .join(Attendance, Attendance.session_id == Session.id)
+        .filter(Attendance.student_id == student_id)
+        .scalar()
+        or 0.0
+    )
+    presence_hours = max(float(total_hours) - float(absence_hours), 0.0)
+
     weighted_sum = 0.0
     coeff_sum = 0.0
+    module_rows = []
     for grade in student.grades:
         weighted_sum += grade.grade * grade.coefficient
         coeff_sum += grade.coefficient
+        module_rows.append(
+            {
+                "course_code": grade.course_code,
+                "course_label": grade.course.label if grade.course else grade.course_code,
+                "grade": round(float(grade.grade), 2),
+                "coefficient": round(float(grade.coefficient), 2),
+                "progress_pct": round(min(max((float(grade.grade) / 20.0) * 100.0, 0.0), 100.0), 1),
+            }
+        )
     average = weighted_sum / coeff_sum if coeff_sum else 0
 
     return {
@@ -194,6 +214,10 @@ def compute_student_dashboard(db: OrmSession, student_id: int) -> dict[str, Any]
         "average": round(average, 2),
         "absences": absences,
         "total_sessions": total_sessions,
+        "absence_hours": round(float(absence_hours), 2),
+        "presence_hours": round(float(presence_hours), 2),
+        "total_hours": round(float(total_hours), 2),
+        "module_rows": module_rows,
     }
 
 
@@ -648,5 +672,156 @@ def generate_historical_template_workbook() -> bytes:
         sessions_df.to_excel(writer, index=False, sheet_name="Sessions")
         attendance_df.to_excel(writer, index=False, sheet_name="Attendance")
         grades_df.to_excel(writer, index=False, sheet_name="Grades")
+    stream.seek(0)
+    return stream.read()
+
+
+def generate_student_bulletin_pdf(db: OrmSession, student_id: int) -> bytes:
+    student = db.get(Student, int(student_id))
+    if not student:
+        raise ServiceError("Etudiant introuvable pour export PDF.")
+
+    dashboard = compute_student_dashboard(db, int(student_id))
+    grades = (
+        db.query(Grade)
+        .join(Course, Course.code == Grade.course_code)
+        .filter(Grade.student_id == int(student_id))
+        .order_by(Grade.course_code.asc())
+        .all()
+    )
+
+    try:
+        from reportlab.lib.pagesizes import A4
+        from reportlab.pdfgen import canvas
+    except Exception as exc:
+        raise ServiceError("La dependance reportlab est requise pour exporter le PDF.") from exc
+
+    stream = BytesIO()
+    c = canvas.Canvas(stream, pagesize=A4)
+    width, height = A4
+    y = height - 50
+
+    c.setFont("Helvetica-Bold", 16)
+    c.drawString(50, y, "Bulletin Etudiant - SGA")
+    y -= 30
+
+    c.setFont("Helvetica", 11)
+    c.drawString(50, y, f"Etudiant: {student.last_name} {student.first_name} (ID: {student.id})")
+    y -= 18
+    c.drawString(50, y, f"Email: {student.email}")
+    y -= 18
+    c.drawString(50, y, f"Date de naissance: {student.birth_date.isoformat() if student.birth_date else '-'}")
+    y -= 24
+
+    c.setFont("Helvetica-Bold", 12)
+    c.drawString(50, y, "Indicateurs")
+    y -= 18
+    c.setFont("Helvetica", 11)
+    c.drawString(50, y, f"Moyenne generale: {dashboard['average']}/20")
+    y -= 16
+    c.drawString(50, y, f"Taux d'absenteisme: {dashboard['absence_rate']}% ({dashboard['absences']}/{dashboard['total_sessions']})")
+    y -= 26
+
+    c.setFont("Helvetica-Bold", 12)
+    c.drawString(50, y, "Notes par cours")
+    y -= 18
+    c.setFont("Helvetica-Bold", 10)
+    c.drawString(50, y, "Cours")
+    c.drawString(280, y, "Note")
+    c.drawString(350, y, "Coeff")
+    c.drawString(430, y, "Pondere")
+    y -= 14
+    c.line(50, y, 545, y)
+    y -= 12
+
+    c.setFont("Helvetica", 10)
+    weighted_sum = 0.0
+    coeff_sum = 0.0
+    if not grades:
+        c.drawString(50, y, "Aucune note enregistree.")
+        y -= 18
+    else:
+        for grade in grades:
+            weighted = grade.grade * grade.coefficient
+            weighted_sum += weighted
+            coeff_sum += grade.coefficient
+            c.drawString(50, y, f"{grade.course_code} - {grade.course.label}")
+            c.drawString(280, y, f"{grade.grade:.2f}")
+            c.drawString(350, y, f"{grade.coefficient:.2f}")
+            c.drawString(430, y, f"{weighted:.2f}")
+            y -= 16
+            if y < 90:
+                c.showPage()
+                y = height - 50
+                c.setFont("Helvetica", 10)
+
+    final_average = (weighted_sum / coeff_sum) if coeff_sum else 0.0
+    y -= 8
+    c.line(50, y, 545, y)
+    y -= 18
+    c.setFont("Helvetica-Bold", 11)
+    c.drawString(50, y, f"Moyenne ponderee finale: {final_average:.2f}/20")
+
+    c.showPage()
+    c.save()
+    stream.seek(0)
+    return stream.read()
+
+
+def generate_attendance_report_pdf(db: OrmSession, course_code: str | None = None) -> bytes:
+    query = db.query(Session)
+    if course_code:
+        query = query.filter(Session.course_code == course_code.strip().upper())
+    sessions = query.order_by(Session.date.asc()).all()
+
+    if not sessions:
+        raise ServiceError("Aucune seance disponible pour le rapport PDF.")
+
+    try:
+        from reportlab.lib.pagesizes import A4
+        from reportlab.pdfgen import canvas
+    except Exception as exc:
+        raise ServiceError("La dependance reportlab est requise pour exporter le PDF.") from exc
+
+    stream = BytesIO()
+    c = canvas.Canvas(stream, pagesize=A4)
+    width, height = A4
+    y = height - 50
+
+    title = "Rapport de Presences - SGA"
+    if course_code:
+        title += f" ({course_code.strip().upper()})"
+
+    c.setFont("Helvetica-Bold", 16)
+    c.drawString(50, y, title)
+    y -= 30
+
+    c.setFont("Helvetica-Bold", 10)
+    c.drawString(50, y, "Date")
+    c.drawString(120, y, "Cours")
+    c.drawString(250, y, "Theme")
+    c.drawString(470, y, "Absents")
+    y -= 14
+    c.line(50, y, 545, y)
+    y -= 12
+
+    c.setFont("Helvetica", 10)
+    for item in sessions:
+        absent_count = len(item.attendance_rows)
+        topic = item.topic if len(item.topic) <= 38 else f"{item.topic[:35]}..."
+
+        c.drawString(50, y, item.date.isoformat())
+        c.drawString(120, y, item.course_code)
+        c.drawString(250, y, topic)
+        c.drawString(470, y, str(absent_count))
+        y -= 16
+
+        if y < 70:
+            c.showPage()
+            y = height - 50
+            c.setFont("Helvetica", 10)
+
+    c.showPage()
+    c.save()
     stream.seek(0)
     return stream.read()

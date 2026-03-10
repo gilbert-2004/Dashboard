@@ -8,11 +8,13 @@ Application web de gestion scolaire construite avec **Python**, **Dash Plotly** 
 - Script de migration Excel vers SQL
 - Import historique Excel depuis l'interface (module dedie avec resume des erreurs)
 - CRUD complet des cours + progression (heures faites / heures prevues)
+- CRUD complet des cours + progression (heures faites / heures prevues) avec barre visuelle
 - Enregistrement des seances + appel numerique des absents + historique
 - Gestion etudiants + tableau de bord (absenteisme, moyenne generale)
 - Workflow Note-Excel (template, saisie hors app, upload)
 - Bonus: authentication de base via `dash-auth`
 - Bonus: analyse des notes avec graphiques Plotly
+- Bonus: export PDF (bulletin etudiant et rapport de presences)
 
 ## Structure
 

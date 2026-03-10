@@ -4,7 +4,14 @@ import dash
 from dash import Input, Output, State, callback, dash_table, dcc, html
 
 from database import get_session
-from services import ServiceError, create_session_with_attendance, list_courses, list_sessions, list_students
+from services import (
+    ServiceError,
+    create_session_with_attendance,
+    generate_attendance_report_pdf,
+    list_courses,
+    list_sessions,
+    list_students,
+)
 
 
 dash.register_page(__name__, path="/sessions", name="Seances & Presences")
@@ -14,16 +21,35 @@ layout = html.Div(
     children=[
         html.H2("Cahier de Texte & Presences", className="section-title"),
         html.Div(
-            className="card",
+            className="session-layout",
             children=[
-                dcc.Dropdown(id="session-course", placeholder="Selectionner un cours"),
-                dcc.DatePickerSingle(id="session-date", date=date.today().isoformat(), className="input"),
-                dcc.Input(id="session-duration", type="number", value=2, placeholder="Duree (h)", className="input"),
-                dcc.Textarea(id="session-topic", placeholder="Theme aborde", className="textarea"),
-                html.H4("Etudiants absents"),
-                dcc.Checklist(id="absent-checklist", className="checklist"),
-                html.Button("Enregistrer la seance", id="btn-session-save", className="btn btn-primary"),
-                html.Div(id="session-feedback", className="feedback"),
+                html.Div(
+                    className="card",
+                    children=[
+                        html.H3("Nouvelle seance"),
+                        html.Div(
+                            className="form-grid",
+                            children=[
+                                dcc.Dropdown(id="session-course", placeholder="Selectionner un cours"),
+                                dcc.DatePickerSingle(id="session-date", date=date.today().isoformat(), className="input"),
+                                dcc.Input(id="session-duration", type="number", value=2, placeholder="Duree (h)", className="input"),
+                            ],
+                        ),
+                        dcc.Textarea(id="session-topic", placeholder="Theme aborde", className="textarea"),
+                        html.Div(className="btn-row", children=[
+                            html.Button("Enregistrer la seance", id="btn-session-save", className="btn btn-primary"),
+                        ]),
+                        html.Div(id="session-feedback", className="feedback"),
+                    ],
+                ),
+                html.Div(
+                    className="card",
+                    children=[
+                        html.H3("Appel numerique"),
+                        html.P("Cochez uniquement les etudiants absents.", className="hero-subtitle"),
+                        dcc.Checklist(id="absent-checklist", className="absent-checklist"),
+                    ],
+                ),
             ],
         ),
         html.Div(
@@ -40,8 +66,10 @@ layout = html.Div(
                         value="date",
                         clearable=False,
                     ),
+                    html.Button("Exporter rapport PDF", id="btn-export-attendance-pdf", className="btn btn-secondary"),
                     html.Button("Actualiser l'historique", id="btn-session-refresh", className="btn"),
                 ]),
+                dcc.Download(id="download-attendance-pdf"),
                 dash_table.DataTable(
                     id="session-table",
                     columns=[
@@ -108,6 +136,20 @@ def save_session(_, course_code, date_value, duration, topic, absent_ids):
         return "Seance enregistree avec succes."
     except ServiceError as exc:
         return str(exc)
+
+
+@callback(
+    Output("download-attendance-pdf", "data"),
+    Input("btn-export-attendance-pdf", "n_clicks"),
+    State("history-course-filter", "value"),
+    prevent_initial_call=True,
+)
+def export_attendance_pdf(_, course_filter):
+    with get_session() as db:
+        file_bytes = generate_attendance_report_pdf(db, course_filter)
+
+    suffix = f"_{course_filter}" if course_filter else "_global"
+    return dcc.send_bytes(file_bytes, filename=f"rapport_presences{suffix}.pdf")
 
 
 @callback(
